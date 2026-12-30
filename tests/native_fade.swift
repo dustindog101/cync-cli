@@ -30,6 +30,7 @@ final class FadeFixture:Helper {
         parseStatus(data)
     }
 }
+setvbuf(stdout,nil,_IOLBF,0) // Keep results visible if a check traps.
 var failures=[String]()
 func check(_ condition:Bool,_ message:String) {
     if !condition { failures.append(message); print("FAIL: \(message)") }
@@ -394,6 +395,74 @@ do {
     helper.handleIncomingRequest(["command":"fade","timeout":635.0,"values":["background":true]],id:UUID().uuidString)
     let remaining=helper.deadline-ProcessInfo.processInfo.systemUptime
     check(remaining>34 && remaining<=35,"ten-minute background fade startup is bounded to 35 seconds")
+}
+
+// A lost or mid-transition report is asked for again instead of waiting out the deadline.
+func deliver(_ helper:FadeFixture,_ command:String,_ values:[String:Any],_ timeout:Double=36) -> String {
+    let id=UUID().uuidString
+    helper.ready=true
+    helper.handleIncomingRequest(["request_id":id,"command":command,"device":helper.profile,"values":values,"timeout":timeout],id:id)
+    return id
+}
+do {
+    let helper=FadeFixture(); defer { helper.stop() }
+    let id=deliver(helper,"set",["brightness":1])
+    waitForQuery(helper); let first=helper.queries
+    helper.nextQueryAt=0; helper.poll()
+    check(helper.queries==first+1,"unanswered readback is requested again")
+    helper.poll()
+    check(helper.queries==first+1,"repeat readbacks are rate limited")
+    helper.report(6); helper.poll()
+    check(readResponse(helper,id)==nil,"a first mismatch may still be a transition")
+    helper.verifyAfter-=Helper.mismatchLimit; helper.poll()
+    let error=readResponse(helper,id)?["error"] as? [String:Any]
+    check(error?["code"] as? String=="STATE_MISMATCH","a settled mismatch fails before the deadline")
+    check((error?["message"] as? String ?? "").contains("6%"),"mismatch names what the bulb reported")
+    check(helper.ready,"a mismatch keeps the working connection")
+}
+do {
+    let helper=FadeFixture(); defer { helper.stop() }
+    let id=deliver(helper,"set",["brightness":40])
+    waitForQuery(helper); helper.verifyAfter-=Helper.mismatchLimit; helper.poll()
+    check(readResponse(helper,id)==nil,"silence is not reported as a mismatch")
+    helper.report(40)
+    check(readResponse(helper,id)?["verified"] as? Bool==true,"a late matching report still verifies")
+}
+do {
+    let helper=FadeFixture(); defer { helper.stop() }
+    _=deliver(helper,"set",["on":false])
+    let before=helper.queries; helper.nextQueryAt=0; helper.poll()
+    check(helper.queries==before+1,"a lost baseline report is requested again")
+}
+// One fade can carry a color.
+do {
+    let helper=FadeFixture(); defer { helper.stop() }
+    let id=deliver(helper,"fade",["brightness":60,"white":20,"duration":0.6])
+    helper.report(0)
+    waitForQuery(helper); let settled=Date().addingTimeInterval(2)
+    while !(helper.fadeVerifying && helper.fadeVerifyAfter<Double.greatestFiniteMagnitude) && Date()<settled { runFor(0.05) }
+    let power=helper.writes.firstIndex { $0.0==0xd0 && $0.1==[1] },color=helper.writes.firstIndex { $0.0==0xe2 && $0.1==[5,20] }
+    check(power==0 && color != nil && color!>0,"a color fade from off powers on before setting color")
+    helper.report(60,90)
+    check(helper.activeFade != nil,"a color fade does not finish on the wrong color")
+    helper.report(60,20)
+    check(readResponse(helper,id)?["verified"] as? Bool==true,"a color fade verifies brightness and color together")
+}
+do {
+    let helper=FadeFixture(); defer { helper.stop() }
+    _=deliver(helper,"fade",["brightness":60,"white":20,"duration":5.0,"background":true])
+    helper.report(30)
+    _=deliver(helper,"set",["white":80])
+    check(helper.activeFade != nil && helper.activeFade!.look.isEmpty,"a new color during a fade replaces the fade's color target")
+}
+// A new request file is handled without waiting for the poll timer.
+do {
+    let helper=FadeFixture(); defer { helper.mailboxWatcher?.cancel(); helper.stop() }
+    helper.watchMailbox()
+    let id=UUID().uuidString
+    writeRequest(helper,["request_id":id,"command":"fade-status"])
+    runFor(0.3)
+    check(readResponse(helper,id)?["ok"] as? Bool==true,"mailbox changes wake the helper")
 }
 
 if failures.isEmpty { print("PASS: native fade timing, power, verification, and cleanup") }

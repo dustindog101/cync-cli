@@ -113,6 +113,19 @@ struct ActiveFade {
     let startedUptime: Double
     let deadline: Double
     let profileId: String?
+    /// RGB or white applied at the start; cleared when a later color control replaces it.
+    var look: [String:Any]
+}
+
+/// Decode the one RGB or white setting in a request. Returns nil when neither is valid.
+func colorSetting(_ v:[String:Any]) -> (expected:[String:Any],payload:[UInt8])? {
+    guard (v["rgb"]==nil) != (v["white"]==nil) else { return nil }
+    if let raw=v["rgb"] {
+        guard let rgb=raw as? [Int],rgb.count==3,rgb.allSatisfy({(0...255).contains($0)}) else { return nil }
+        return (["rgb":rgb],[4]+rgb.map { UInt8($0) })
+    }
+    guard let w=v["white"] as? Int,(0...100).contains(w) else { return nil }
+    return (["white":w],[5,UInt8(w)])
 }
 
 struct ObserverRequest {
@@ -144,6 +157,8 @@ class Helper:NSObject,NSApplicationDelegate,CBCentralManagerDelegate,CBPeriphera
     var fadeVerifyAfter=Double.greatestFiniteMagnitude
     var observers=[ObserverRequest]()
     var latestFadeStatus:[String:Any]?
+    var nextQueryAt=0.0,mailboxWatcher:DispatchSourceFileSystemObject?
+    static let requeryInterval=0.7,mismatchLimit=5.0
 
     var jobID:String { job?["request_id"] as? String ?? "" }
     var node:Int { profile["node"] as? Int ?? 0 }
@@ -156,6 +171,43 @@ class Helper:NSObject,NSApplicationDelegate,CBCentralManagerDelegate,CBPeriphera
         recoverInterruptedFade()
         central=CBCentralManager(delegate:self,queue:.main,options:[CBCentralManagerOptionShowPowerAlertKey:true])
         pollTimer=Timer.scheduledTimer(withTimeInterval:0.1,repeats:true) { [weak self] _ in self?.poll() }
+        watchMailbox()
+    }
+
+    /// React to a new request immediately; pollTimer still owns deadlines and is the fallback.
+    func watchMailbox() {
+        let descriptor=open(runtime.path,O_EVTONLY)
+        guard descriptor>=0 else { return }
+        let watcher=DispatchSource.makeFileSystemObjectSource(fileDescriptor:descriptor,eventMask:.write,queue:.main)
+        watcher.setEventHandler { [weak self] in self?.poll() }
+        watcher.setCancelHandler { close(descriptor) }
+        watcher.resume(); mailboxWatcher=watcher
+    }
+
+    /// When the pending final readback began, or nil if nothing is being verified.
+    var verificationStarted:Double? {
+        let started=activeFade != nil ? (fadeVerifying ? fadeVerifyAfter:Double.greatestFiniteMagnitude)
+            : (job != nil && phase=="verifying" ? verifyAfter:Double.greatestFiniteMagnitude)
+        return started<Double.greatestFiniteMagnitude ? started:nil
+    }
+
+    /// One report can be lost or arrive mid-transition, so keep asking until the state matches.
+    /// If the bulb keeps reporting something else, say so instead of waiting out the deadline.
+    func followUpReadback(_ uptime:Double) {
+        let baseline=["fadeBaseline","offBaseline","colorWhiteBaseline"].contains(phase)
+        guard ready,baseline || verificationStarted != nil || !observers.isEmpty else { return }
+        if let started=verificationStarted,Date().timeIntervalSince1970-started>Self.mismatchLimit,
+           let seen=state["observed_at"] as? Double,seen>=started,observers.isEmpty {
+            fail("STATE_MISMATCH","The bulb answered but reports \(describeState()) instead of the requested setting. It may not support that exact level.")
+            return
+        }
+        if uptime>=nextQueryAt { nextQueryAt=uptime+Self.requeryInterval; queryState() }
+    }
+    func describeState() -> String {
+        guard state["on"] as? Bool==true else { return "off" }
+        let level="\(state["brightness"] as? Int ?? 0)%"
+        if let white=state["white"] as? Int { return level+", white tone \(white)" }
+        return level+", RGB \((state["rgb"] as? [Int] ?? []).map(String.init).joined(separator:","))"
     }
 
     func fadeStatusPath() -> URL { runtime.appendingPathComponent("fade-status.json") }
@@ -229,6 +281,7 @@ class Helper:NSObject,NSApplicationDelegate,CBCentralManagerDelegate,CBPeriphera
         if job != nil && activeFade==nil {
             if uptime>deadline { fail("TIMEOUT","Bulb did not confirm the request. Check range, Bluetooth permission and other connected apps.") }
         }
+        followUpReadback(uptime)
         if ready && job==nil && activeFade==nil && observers.isEmpty && Date().timeIntervalSince(lastActivity)>90 { disconnect() }
         let urgent=(try? FileManager.default.contentsOfDirectory(at:runtime,includingPropertiesForKeys:nil))?
             .filter { $0.lastPathComponent.hasPrefix("priority-") && $0.pathExtension=="json" }
@@ -303,21 +356,17 @@ class Helper:NSObject,NSApplicationDelegate,CBCentralManagerDelegate,CBPeriphera
         if cmd=="set",activeFade != nil,ready,isSameDevice(object["device"] as? [String:Any]),
            let v=object["values"] as? [String:Any],!v.isEmpty,
            Set(v.keys).isSubset(of:["white","rgb"]) {
-            var desired=[String:Any](),payload=[UInt8]()
-            if v.count==1,let w=v["white"] as? Int,(0...100).contains(w) {
-                desired=["white":w]; payload=[5,UInt8(w)]
-            } else if v.count==1,let rgb=v["rgb"] as? [Int],rgb.count==3,rgb.allSatisfy({(0...255).contains($0)}) {
-                desired=["rgb":rgb]; payload=[4]+rgb.map { UInt8($0) }
-            } else {
+            guard let color=colorSetting(v) else {
                 writeResponse(["schema_version":1,"request_id":id,"ok":false,"verified":false,
                                "error":["code":"INVALID_VALUE","message":"Choose one valid white or RGB value."]]); return
             }
+            activeFade?.look=[:]
             cancelColorObservers()
             let timeout=min(35,max(1,object["timeout"] as? Double ?? 35))
             let now=Date().timeIntervalSince1970
             observers.append(ObserverRequest(requestId:id,command:cmd,deadline:ProcessInfo.processInfo.systemUptime+timeout,
-                                             expected:desired,verifyAfter:now+0.5))
-            if !send(0xe2,payload) { fail("GATT_WRITE_FAILED","Could not send the color control."); return }
+                                             expected:color.expected,verifyAfter:now+0.5))
+            if !send(0xe2,color.payload) { fail("GATT_WRITE_FAILED","Could not send the color control."); return }
             after(0.5) {
                 if self.observers.contains(where:{$0.requestId==id}) { self.queryState() }
             }
@@ -542,7 +591,7 @@ class Helper:NSObject,NSApplicationDelegate,CBCentralManagerDelegate,CBPeriphera
 
             if activeFade != nil {
                 if phase=="fadeBaseline" { rememberBrightness(brightness); beginFade(); continue }
-                if let fade=activeFade,fadeVerifying && now>=fadeVerifyAfter && matches(["brightness":fade.target,"on":fade.target>0]) {
+                if let fade=activeFade,fadeVerifying && now>=fadeVerifyAfter && matches(["brightness":fade.target,"on":fade.target>0]),matches(fade.look) {
                     rememberBrightness(state["brightness"] as? Int ?? fade.target)
                     guard activeFade?.operationId==fade.operationId else { return }
                     guard saveFadeStatus(["operation_id":fade.operationId,"status":"completed","state":state]) else {
@@ -591,6 +640,7 @@ class Helper:NSObject,NSApplicationDelegate,CBCentralManagerDelegate,CBPeriphera
     }
 
     func queryState() {
+        nextQueryAt=ProcessInfo.processInfo.systemUptime+Self.requeryInterval
         _=send(0xda,[])
         if let p=peer,let n=notify { after(0.25) { if self.ready,self.peer===p { p.writeValue(Data([1]),for:n,type:.withResponse) } } }
     }
@@ -604,6 +654,7 @@ class Helper:NSObject,NSApplicationDelegate,CBCentralManagerDelegate,CBPeriphera
             let validTarget=restore ? v["brightness"]==nil : b.map { (0...100).contains($0) } ?? false
             let dur=(v["duration"] as? Double) ?? (v["duration"] as? NSNumber)?.doubleValue
             guard validTarget,let duration=dur,(0.2...600).contains(duration) else { fail("INVALID_VALUE","Fade requires brightness 0–100 or restore_brightness, and duration 0.2–600 seconds (10 minutes)."); return }
+            guard (v["rgb"]==nil && v["white"]==nil) || colorSetting(v) != nil else { fail("INVALID_VALUE","Choose one valid white or RGB value."); return }
             phase="fadeBaseline"; queryState(); return
         }
         let setBrightness=(v["brightness"] as? Int) ?? (v["brightness"] as? NSNumber)?.intValue
@@ -612,20 +663,13 @@ class Helper:NSObject,NSApplicationDelegate,CBCentralManagerDelegate,CBPeriphera
         }
         var packets=[(UInt8,[UInt8])](); expected=[:]
         if command()=="set" {
-            guard v["rgb"]==nil || v["white"]==nil else { fail("INVALID_VALUE","Choose RGB or white, not both."); return }
             let explicitColorOrWhite=(v["rgb"] != nil || v["white"] != nil) && v["on"] == nil && v["brightness"] == nil
             if explicitColorOrWhite && phase != "colorWhiteBaselineReady" {
                 phase="colorWhiteBaseline"; queryState(); return
             }
-            if let rgb=v["rgb"] {
-                guard let rgbList=rgb as? [Any] else { fail("INVALID_VALUE","RGB values must be 0–255."); return }
-                let parsedRgb=rgbList.compactMap { ($0 as? Int) ?? ($0 as? NSNumber)?.intValue }
-                guard parsedRgb.count==3,parsedRgb.allSatisfy({(0...255).contains($0)}) else { fail("INVALID_VALUE","RGB values must be 0–255."); return }
-                expected["rgb"]=parsedRgb; packets.append((0xe2,[4]+parsedRgb.map { UInt8($0) }))
-            }
-            if let w=(v["white"] as? Int) ?? (v["white"] as? NSNumber)?.intValue {
-                guard (0...100).contains(w) else { fail("INVALID_VALUE","White warmth must be 0–100."); return }
-                expected["white"]=w; packets.append((0xe2,[5,UInt8(w)]))
+            if v["rgb"] != nil || v["white"] != nil {
+                guard let color=colorSetting(v) else { fail("INVALID_VALUE","Choose one RGB value (0–255 each) or one white tone (0–100)."); return }
+                expected=color.expected; packets.append((0xe2,color.payload))
             }
             if let b=setBrightness {
                 guard (0...100).contains(b) else { fail("INVALID_VALUE","Brightness must be 0–100."); return }
@@ -648,7 +692,8 @@ class Helper:NSObject,NSApplicationDelegate,CBCentralManagerDelegate,CBPeriphera
         for (index,item) in packets.enumerated() {
             after(Double(index)*0.15) { if self.jobID==id && self.generation==gen { _=self.send(item.0,item.1) } }
         }
-        after(Double(packets.count)*0.15+0.35) {
+        // Only writes need settling time; a plain status can ask right away.
+        after(packets.isEmpty ? 0:Double(packets.count)*0.15+0.35) {
             if self.jobID==id && self.generation==gen { self.verifyAfter=Date().timeIntervalSince1970; self.queryState() }
         }
     }
@@ -685,6 +730,7 @@ class Helper:NSObject,NSApplicationDelegate,CBCentralManagerDelegate,CBPeriphera
         guard let desired=target else { return }
         let id=jobID
         let isBackground=values()["background"] as? Bool == true
+        let color=colorSetting(values())
         phase="fading"
         fadeVerifying=false; fadeVerifyAfter=Double.greatestFiniteMagnitude
         fadeActivity=ProcessInfo.processInfo.beginActivity(options:.userInitiated,reason:"Cync fade")
@@ -693,7 +739,8 @@ class Helper:NSObject,NSApplicationDelegate,CBCentralManagerDelegate,CBPeriphera
         let fadeDeadline = !isBackground && deadline>started ? deadline : started+min(700,max(1,duration+35))
         fadeGeneration+=1
         let currentFadeGen=fadeGeneration
-        activeFade=ActiveFade(operationId:id,isBackground:isBackground,target:desired,duration:duration,startedUptime:started,deadline:fadeDeadline,profileId:profile["id"] as? String)
+        activeFade=ActiveFade(operationId:id,isBackground:isBackground,target:desired,duration:duration,startedUptime:started,deadline:fadeDeadline,profileId:profile["id"] as? String,
+                              look:color?.expected ?? [:])
         guard saveFadeStatus(["operation_id":id,"status":"running"]) else {
             fail("STATE_SAVE_FAILED","Could not save the fade operation before starting."); return
         }
@@ -701,7 +748,13 @@ class Helper:NSObject,NSApplicationDelegate,CBCentralManagerDelegate,CBPeriphera
             writeResponse(["schema_version":1,"request_id":id,"ok":true,"connected":ready,"accepted":true,"verified":false,"operation_id":id])
             job=nil; expected=[:]
         }
-        if desired>0 && state["on"] as? Bool != true { _=send(0xd0,[1]) }
+        let wasOff=state["on"] as? Bool != true
+        if desired>0 && wasOff { _=send(0xd0,[1]) }
+        if let color=color {
+            // Power-on must land first; a replaced fade or color must not apply this one late.
+            if wasOff { after(0.15) { if self.fadeGeneration==currentFadeGen,self.activeFade?.look.isEmpty==false { _=self.send(0xe2,color.payload) } } }
+            else { _=send(0xe2,color.payload) }
+        }
         fadeTimer=Timer.scheduledTimer(withTimeInterval:duration/Double(steps),repeats:true) { timer in
             guard self.fadeGeneration==currentFadeGen else { timer.invalidate(); return }
             let progress=min(1,max(0,(ProcessInfo.processInfo.systemUptime-started)/duration))
@@ -750,11 +803,12 @@ class Helper:NSObject,NSApplicationDelegate,CBCentralManagerDelegate,CBPeriphera
             writeResponse(["schema_version":1,"request_id":obs.requestId,"ok":false,"verified":false,"connected":false,"error":["code":code,"message":message]])
         }
         observers.removeAll()
-        guard job != nil else { disconnect(); return }
+        // An off or mismatching report proves the connection works; keep it.
+        let healthy=["LIGHT_OFF","STATE_MISMATCH"].contains(code)
+        guard job != nil else { if !healthy { disconnect() }; return }
         let id=jobID; fadeTimer?.invalidate(); endFadeActivity(); job=nil; expected=[:]
         phase="idle"; lastActivity=Date()
-        // A fresh off report is a valid connection, not a radio failure.
-        if code != "LIGHT_OFF" { disconnect() }
+        if !healthy { disconnect() }
         writeResponse(["schema_version":1,"request_id":id,"ok":false,"verified":false,"connected":ready,"error":["code":code,"message":message]])
     }
     func writeResponse(_ value:[String:Any]) {

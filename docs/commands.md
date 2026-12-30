@@ -38,15 +38,29 @@ cync '#33AAFF'                    # power on and apply color
 cync color blue                   # explicit color; preserves power
 cync color blue 40                # explicit color plus brightness; turns on
 cync rgb 255 0 0                  # explicit RGB channels, 0–255
-cync white                        # power on, tunable-white level 50
+cync 40 red                       # any order; also on red 40, red 40%
+cync warm 40                      # warm white at 40%; also cool, neutral
+cync +10                          # step from the current level; also -10
+cync brighter                     # +20; dimmer is -20
+cync rgb 255 0 0 40               # RGB channels plus brightness
+cync white                        # power on, tunable-white tone 50
+cync white 30 80                  # white tone 30 at 80% brightness
 cync white 30                     # white tone only; preserves power
 cync white 0                      # white tone 0, not brightness/off
 cync set --on --brightness 40 --white 60
 cync set --color red --brightness 40
 ```
 
-Brightness and white level are integers 0–100. White level is the bulb's relative
-warmth control, not Kelvin. Brightness 0 turns off; combining it with `--on` is
+Power, brightness, and color words combine in any order and ignore case. Giving
+one twice, or combining `off` with anything else, fails before device access. A
+number is brightness everywhere except directly after `white`, where the first
+number is tone (`cync 40 white` sets brightness 40). Steps read fresh status first
+and stop at 1%; only `0` or `off` turns the light off. An unsigned number is absolute.
+
+Brightness and white tone are integers 0–100. Tone runs from 0 (warmest) to 100
+(coolest) and is not Kelvin. `warm`, `neutral`, and `cool` are tones 0, 50, and 100.
+As shortcuts, `white` and `warm-white` use the white LEDs; `cync color white`
+and `cync color warm-white` still mix RGB. Brightness 0 turns off; combining it with `--on` is
 invalid. RGB and white are mutually exclusive. Explicit color-only/white-level
 commands require the bulb on to obtain matching readback; a fresh off baseline
 returns `LIGHT_OFF` promptly. Use `cync on` first, or combine `--on` and
@@ -54,8 +68,8 @@ returns `LIGHT_OFF` promptly. Use `cync on` first, or combine `--on` and
 quantizes reported RGB; small differences from requested channels are expected.
 Supported brightness levels can also depend on firmware: the bulb used in the
 2026-10-20 review reported 6% after requests for 1% or 2%, while 5% and 10%
-verified. Such a mismatch fails verification; the CLI does not silently declare
-the requested level reached. This observation is not a universal minimum.
+verified. Such a mismatch fails with `STATE_MISMATCH` after about five seconds,
+naming what the bulb reports; the CLI does not declare the requested level reached. This observation is not a universal minimum.
 
 ## Fades
 
@@ -70,8 +84,13 @@ cync fade 70 1.5m                 # 90 seconds
 cync fade 0 10m                   # fade down, then turn off at the end
 cync fade 70 1m --wait            # wait for verified completion
 cync fade status                 # most recent fade, including final result
-cync fade cancel                 # stop at the last applied level
+cync fade cancel                 # stop at the last applied level; also cync stop
 ```
+
+A fade can carry a color: `cync fade 40 red 5`, `cync red 40 5s`, or
+`cync fade on warm 1m`. The color changes at the start and only brightness ramps.
+In a fade the first bare number is brightness and the second is seconds; a time with
+a unit can go anywhere, and turns an ordinary command into a fade (`cync off 10s`).
 
 Use either positional TIME or `--duration`, once. Durations accept plain seconds
 or case-insensitive `s`, `m`, `h` suffixes (for example, `0.1h` is six minutes).
@@ -85,7 +104,7 @@ it. If the CLI has never observed a positive level for the profile, `on` falls
 back to 100%. A numeric target remains explicit. The same default two-second
 duration and optional TIME/`--duration` apply to these words.
 
-Fades change brightness only and power on when the target is positive. They run
+Fades ramp brightness only and power on when the target is positive. They run
 on the Mac over Bluetooth, interpolating from a fresh baseline using monotonic
 elapsed time. They use whole-percent steps at the original approximately 150 ms
 cadence through five minutes, including repeated rounded levels. Longer fades

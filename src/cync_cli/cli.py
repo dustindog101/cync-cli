@@ -8,7 +8,7 @@ import sys
 import time
 from typing import Any
 
-from . import auth, backend, config
+from . import __version__, auth, backend, config, controls
 from .colors import NAMED_COLORS, format_rgb, parse_percent, parse_rgb
 from . import scenes as scene_store
 
@@ -39,7 +39,8 @@ class CLIArgumentParser(argparse.ArgumentParser):
             self.exit(2)
         if self.prog == "cync" and "invalid choice" in message:
             token = message.split("invalid choice:", 1)[1].split("(", 1)[0].strip()
-            self.exit(2, f"cync: unknown command or color {token}; try `cync red`, `cync 35`, or `cync --help`\n")
+            hint = controls.suggest(token.strip("'"), [*_COMMANDS, *_ALIASES])
+            self.exit(2, f"cync: unknown command or color {token}{hint}\nTry `cync red`, `cync 35`, or `cync --help`.\n")
         super().error(message)
 
     def format_help(self):
@@ -48,17 +49,20 @@ class CLIArgumentParser(argparse.ArgumentParser):
                 "usage: cync [COMMAND [ARGS...]] [--json] [--device NAME]\n\n"
                 "Control Cync lights with short commands.\n\n"
                 "Everyday commands:\n"
-                "  cync red [BRIGHTNESS]    Set a named or hex color\n"
-                "  cync 35                  Set brightness; 0 turns the light off\n"
+                "  cync red [BRIGHTNESS]    Set a named or hex color; any order works\n"
+                "  cync warm|cool [BRIGHTNESS] Set warm or cool white\n"
+                "  cync 35 | +10 | -10      Set or step brightness; 0 turns the light off\n"
+                "  cync red 40 5s           Fade to a color and brightness over time\n"
                 "  cync on | off | status   Power and inspect the selected light\n"
                 "  cync fade 70|on|off [TIME] Fade to brightness, on, or off\n"
-                "  cync white [LEVEL]       Set white level (default 50)\n"
+                "  cync stop                Stop a running fade\n"
+                "  cync white [TONE] [BRIGHTNESS] Set white tone, 0 warm to 100 cool\n"
                 "  cync save NAME           Save the current scene\n"
                 "  cync scene NAME          Apply a saved scene\n"
                 "  cync lights              List paired lights\n"
                 "  cync use NAME|NUMBER     Select a light from its name or numbered list\n"
                 "  cync login               Import paired lights from your account\n\n"
-                "Examples: cync red 100 · cync '#33AAFF' · cync 35 · cync fade 70 8 · cync save Evening\n"
+                "Examples: cync red 100 · cync 40 blue · cync '#33AAFF' · cync fade 70 8 · cync save Evening\n"
                 "More: toggle, scenes, brightness, color, rgb, set, info, scan, watch, doctor, test, disconnect, shutdown, devices, auth\n"
                 "Run `cync help` or `cync COMMAND help` for advanced options.\n"
             )
@@ -73,6 +77,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--json", action="store_true", help="print a stable JSON result")
     parser.add_argument("--device", help="device id or configured name (defaults to selected device)")
+    parser.add_argument("--version", action="version", version=f"cync {__version__}")
     parser._concise_root_help = True
     sub = parser.add_subparsers(dest="command", metavar="COMMAND", parser_class=CLIArgumentParser)
 
@@ -90,13 +95,15 @@ def build_parser() -> argparse.ArgumentParser:
     _add_output_options(p)
     p = sub.add_parser("rgb", help="set red, green, and blue channels")
     p.add_argument("red"); p.add_argument("green"); p.add_argument("blue")
+    p.add_argument("brightness", nargs="?", help="optional brightness from 0 to 100")
     _add_output_options(p)
-    p = sub.add_parser("white", help="set tunable-white level from 0 to 100")
-    p.add_argument("percent", nargs="?")
+    p = sub.add_parser("white", help="set tunable-white tone from 0 (warm) to 100 (cool)")
+    p.add_argument("percent", nargs="?", metavar="TONE", help="0 (warmest) to 100 (coolest); default 50, and turns on")
+    p.add_argument("brightness", nargs="?", help="optional brightness from 0 to 100")
     _add_output_options(p)
     p = sub.add_parser("set", help="change multiple light settings in one command")
-    p.add_argument("color_value", nargs="?", help="optional named or hexadecimal color")
-    p.add_argument("brightness_value", nargs="?", help="optional brightness from 0 to 100")
+    p.add_argument("settings", nargs="*", metavar="SETTING",
+                   help="any order: on, off, 40, +10, a color, warm, neutral, or cool")
     power = p.add_mutually_exclusive_group()
     power.add_argument("--on", dest="on", action="store_true", default=None)
     power.add_argument("--off", dest="off", action="store_true")
@@ -104,12 +111,14 @@ def build_parser() -> argparse.ArgumentParser:
     group = p.add_mutually_exclusive_group()
     group.add_argument("--color")
     group.add_argument("--white")
+    p.add_argument("--shortcut", action="store_true", help=argparse.SUPPRESS)
     _add_output_options(p)
     p = sub.add_parser("fade", help="fade to a brightness over time")
-    p.add_argument("brightness", metavar="TARGET", help="brightness 0–100, on (previous brightness), off (0), status, or cancel")
+    p.add_argument("settings", nargs="+", metavar="TARGET",
+                   help="brightness 0–100, +10, on (previous brightness), or off (0), with an optional color; "
+                        "then an optional TIME of 0.2–600 seconds as 60, 60s, or 1m (default: 2 seconds). "
+                        "Also: status, or cancel")
     p.add_argument("--wait", action="store_true", help="wait for verified completion (default: return after the fade starts)")
-    p.add_argument("duration_pos", nargs="?", type=_fade_duration, metavar="TIME",
-                   help="0.2–600 seconds; accepts 60, 60s, or 1m (default: 2 seconds)")
     p.add_argument("--duration", dest="duration_flag", type=_fade_duration, metavar="TIME",
                    help="same duration as TIME; specify only one")
     _add_output_options(p)
@@ -163,21 +172,35 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _numeric_token(value: str) -> bool:
-    try:
-        float(value)
-        return True
-    except ValueError:
-        return False
-
-
+_COMMANDS = {"status", "info", "on", "off", "toggle", "doctor", "disconnect", "shutdown", "scan", "brightness",
+             "color", "rgb", "white", "set", "fade", "watch", "test", "help", "scene", "devices", "auth"}
 _ALIASES = {
     "lights": ["devices", "list"],
     "scenes": ["scene", "list"],
     "login": ["auth", "login"],
     "save": ["scene", "save"],
     "use": ["devices", "use"],
+    "stop": ["fade", "cancel"],
 }
+
+_FADE_ACTIONS = {"status": "status", "cancel": "cancel", "stop": "cancel"}
+_VALUE_OPTIONS = {"--device", "--brightness", "--color", "--white", "--duration"}
+
+
+def _split_options(argv: list[str]) -> tuple[list[str], list[str]]:
+    """Separate options (with their values) from bare words, so either may come first."""
+    words, options = [], []
+    index = 0
+    while index < len(argv):
+        token = argv[index]
+        if token.startswith("-") and not controls.is_step(token):
+            width = 2 if token in _VALUE_OPTIONS else 1
+            options += argv[index:index + width]
+            index += width
+        else:
+            words.append(token)
+            index += 1
+    return words, options
 
 
 def _normalize_help(argv: list[str]) -> list[str]:
@@ -218,8 +241,8 @@ def _normalize_help(argv: list[str]) -> list[str]:
                 continue
         if token == "help":
             return args[:index] + output_options + ["help"] + path + args[cursor + 1:]
-        if path == ["fade"] and token in {"status", "cancel"}:
-            path.append(token)
+        if path == ["fade"] and token in _FADE_ACTIONS:
+            path.append(_FADE_ACTIONS[token])
             cursor += 1
             continue
         action = next((a for a in parser._actions if isinstance(a, argparse._SubParsersAction)), None)
@@ -228,7 +251,7 @@ def _normalize_help(argv: list[str]) -> list[str]:
         for name in names:
             if name not in choices:
                 if cursor == index and cursor + 1 < len(args) and args[cursor + 1] == "help":
-                    if _numeric_token(token):
+                    if controls.is_number(token):
                         return args[:index] + ["help", "brightness"] + args[cursor + 2:]
                     try:
                         parse_rgb(token)
@@ -265,37 +288,25 @@ def _normalize_shortcuts(argv: list[str]) -> list[str]:
         return args[:index] + expanded + args[index + 1 :]
     if token == "scene" and index + 1 < len(args) and args[index + 1] not in {"list", "save", "show", "apply", "delete", "help", "--help", "-h"}:
         return args[:index] + ["scene", "apply"] + args[index + 1 :]
-    known = {"status", "info", "on", "off", "toggle", "doctor", "disconnect", "shutdown", "scan", "brightness", "color", "rgb", "white", "set", "fade", "watch", "test", "help", "scene", "devices", "auth"}
-    if token in known:
-        return args
-    # A numeric token is always a brightness shortcut, even when six digits
-    # could also be interpreted as a raw hexadecimal color.
-    if _numeric_token(token):
-        return args[:index] + ["brightness", token] + args[index + 1 :]
-    try:
-        parse_rgb(token)
-    except ValueError:
-        return args
-    tail = args[index + 1 :]
-    brightness_index = None
-    cursor = 0
-    while cursor < len(tail):
-        if tail[cursor] == "--device":
-            cursor += 2
-            continue
-        if tail[cursor] == "--json" or tail[cursor].startswith("--device="):
-            cursor += 1
-            continue
-        if _numeric_token(tail[cursor]):
-            brightness_index = cursor
-        break
-    if brightness_index is None:
-        expanded = ["set", "--on", "--color", token] + tail
-    else:
-        brightness = tail[brightness_index]
-        rest = tail[:brightness_index] + tail[brightness_index + 1 :]
-        expanded = ["set", "--color", token, "--brightness", brightness] + rest
-    return args[:index] + expanded
+    command = token.lower()
+    if command in _COMMANDS:
+        words, options = _split_options(args[index + 1:])
+        if command in {"on", "off"} and words:
+            return args[:index] + _setting_command([command, *words], options)
+        if command in {"set", "fade"}:
+            return args[:index] + [command, *options, *words]
+        return args[:index] + [command] + args[index + 1:]
+    if controls.is_setting(token):
+        return args[:index] + _setting_command(*_split_options(args[index:]))
+    return args
+
+
+def _setting_command(words: list[str], options: list[str]) -> list[str]:
+    if any(controls.is_duration(word) for word in words):
+        return ["fade", *options, *words]
+    if len(words) == 1 and controls.is_number(words[0].removesuffix("%")) and not controls.is_step(words[0]):
+        return ["brightness", *options, *words]
+    return ["set", "--shortcut", *options, *words]
 
 
 def _help_text(topic: str | list[str] | None = None) -> str:
@@ -335,23 +346,11 @@ def _duration(value: str) -> int:
     return result
 
 
-_DURATION_UNITS = {"s": 1.0, "m": 60.0, "h": 3600.0}
-
-
 def _fade_duration(value: str) -> float:
-    """Read a fade duration in seconds. Accepts 8, 30s, 5m, or 1.5m."""
-    text = value.strip().lower()
-    multiplier = 1.0
-    if text and text[-1] in _DURATION_UNITS:
-        multiplier = _DURATION_UNITS[text[-1]]
-        text = text[:-1].strip()
     try:
-        result = float(text) * multiplier
+        return controls.parse_duration(value)
     except ValueError as exc:
-        raise argparse.ArgumentTypeError("fade duration must be a number of seconds, or a value with s, m, or h, such as 8, 30s, 5m, or 1.5m") from exc
-    if not 0.2 <= result <= 600:
-        raise argparse.ArgumentTypeError("fade duration must be from 0.2 to 600 seconds (10 minutes)")
-    return result
+        raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
 def _watch_interval(value: str) -> float:
@@ -398,9 +397,18 @@ def _device(selector: str | None, *, auto_login: bool = False) -> dict[str, Any]
     return device
 
 
+_DROPPED_LINK = {"DISCONNECTED", "CONNECTION_FAILED", "GATT_ERROR"}
+
+
 def _request(command: str, device: dict[str, Any] | None = None, values: dict[str, Any] | None = None, *, require_verified: bool = True, timeout: float = 35) -> dict[str, Any]:
     try:
-        response = backend.request(command, device=device, values=values or {}, timeout=timeout)
+        try:
+            response = backend.request(command, device=device, values=values or {}, timeout=timeout)
+        except backend.BackendError as exc:
+            # These carry absolute values, so repeating one after a dropped link is safe.
+            if command not in {"status", "info", "set"} or exc.code not in _DROPPED_LINK:
+                raise
+            response = backend.request(command, device=device, values=values or {}, timeout=timeout)
     except Exception as exc:
         code = getattr(exc, "code", "request_failed")
         message = getattr(exc, "message", str(exc))
@@ -444,54 +452,87 @@ def _control_args(args: argparse.Namespace) -> tuple[str, dict[str, Any]]:
             return "set", {"rgb": rgb}
         brightness = parse_percent(args.brightness, name="brightness")
         return "set", {"rgb": rgb, "brightness": brightness}
-    if command == "rgb": return "set", {"rgb": list(parse_rgb(f"{args.red},{args.green},{args.blue}"))}
+    if command == "rgb":
+        values = {"rgb": list(parse_rgb(f"{args.red},{args.green},{args.blue}"))}
+        if args.brightness is not None:
+            values["brightness"] = parse_percent(args.brightness, name="brightness")
+        return "set", values
     if command == "white":
         if args.percent is None:
             return "set", {"white": 50, "on": True}
-        return "set", {"white": parse_percent(args.percent, name="white")}
-    if command == "set":
-        values: dict[str, Any] = {}
-        positional_color = getattr(args, "color_value", None)
-        positional_brightness = getattr(args, "brightness_value", None)
-        if positional_color is not None or positional_brightness is not None:
-            if args.color is not None or args.white is not None or args.brightness is not None or args.on is not None or args.off:
-                raise CLIError("invalid_input", "Use positional color/brightness or the --color/--white/--brightness flags, not both")
-            if positional_color is None:
-                raise CLIError("invalid_input", "A positional brightness shortcut needs a value; try `cync set 35`")
-            if _numeric_token(positional_color):
-                if positional_brightness is not None:
-                    raise CLIError("invalid_input", "A numeric value is brightness; add a color name before it")
-                values["brightness"] = parse_percent(positional_color, name="brightness")
-            else:
-                values["rgb"] = list(_parse_cli_color(positional_color))
-                if positional_brightness is not None:
-                    values["brightness"] = parse_percent(positional_brightness, name="brightness")
-            return "set", values
-        if args.on is not None: values["on"] = True
-        if args.off: values["on"] = False
-        if args.brightness is not None: values["brightness"] = parse_percent(args.brightness, name="brightness")
-        if args.color is not None: values["rgb"] = list(_parse_cli_color(args.color))
-        if args.white is not None: values["white"] = parse_percent(args.white, name="white")
-        if not values: raise CLIError("invalid_input", "Choose at least one of --on, --off, --brightness, --color, or --white")
-        if values.get("brightness") == 0 and values.get("on") is True:
-            raise CLIError("invalid_input", "Brightness 0 turns the light off; remove --on")
+        values = {"white": parse_percent(args.percent, name="white")}
+        if args.brightness is not None:
+            values["brightness"] = parse_percent(args.brightness, name="brightness")
         return "set", values
+    if command == "set":
+        return "set", _set_values(args)
     if command == "fade":
-        positional = getattr(args, "duration_pos", None)
-        flag = getattr(args, "duration_flag", None)
-        if positional is not None and flag is not None:
-            raise CLIError("invalid_input", "Specify fade duration once: use a positional value or --duration")
-        duration = positional if positional is not None else flag if flag is not None else 2.0
-        target = args.brightness.lower()
-        if target == "on":
-            return "fade", {"restore_brightness": True, "duration": duration}
-        brightness = 0 if target == "off" else parse_percent(args.brightness, name="brightness")
-        return "fade", {"brightness": brightness, "duration": duration}
+        return "fade", _fade_values(args)
     raise CLIError("invalid_command", f"Unsupported command {command}")
 
 
+def _set_values(args: argparse.Namespace) -> dict[str, Any]:
+    values = controls.parse_settings(args.settings)
+    if "duration" in values:
+        raise CLIError("invalid_input", "A time needs a fade, such as `cync fade 40 red 5s`")
+    flags: dict[str, Any] = {}
+    if args.on: flags["on"] = True
+    if args.off: flags["on"] = False
+    if args.brightness is not None: flags["brightness"] = parse_percent(args.brightness, name="brightness")
+    if args.color is not None: flags["rgb"] = list(_parse_cli_color(args.color))
+    if args.white is not None: flags["white"] = parse_percent(args.white, name="white")
+    for group in ({"on"}, {"brightness", "brightness_step"}, {"rgb", "white"}):
+        if group & values.keys() and group & flags.keys():
+            raise CLIError("invalid_input", "Give each setting once: as a word or as a flag, not both")
+    values.update(flags)
+    if not values:
+        raise CLIError("invalid_input", "Choose at least one setting, such as `cync set 40 red`")
+    if values.get("on") is False and len(values) > 1:
+        raise CLIError("invalid_input", "Off cannot be combined with a color or brightness")
+    if values.get("on") and values.get("brightness") == 0:
+        raise CLIError("invalid_input", "Brightness 0 turns the light off; remove on")
+    # Color shortcuts turn the light on; explicit `set` preserves power.
+    if args.shortcut and values.keys() <= {"rgb", "white"}:
+        values["on"] = True
+    return _resolve_step(values, args.device)
+
+
+def _fade_values(args: argparse.Namespace) -> dict[str, Any]:
+    values = controls.parse_settings(args.settings, fade=True)
+    if args.duration_flag is not None:
+        if "duration" in values:
+            raise CLIError("invalid_input", "Specify fade duration once: use a positional value or --duration")
+        values["duration"] = args.duration_flag
+    values.setdefault("duration", 2.0)
+    power = values.pop("on", None)
+    if power is False:
+        if values.keys() != {"duration"}:
+            raise CLIError("invalid_input", "Fade off cannot be combined with a color or brightness")
+        values["brightness"] = 0
+    elif not {"brightness", "brightness_step"} & values.keys():
+        if power is None:
+            raise CLIError("invalid_input", "A fade needs a brightness, on, or off, such as `cync fade 40 red 5s`")
+        values["restore_brightness"] = True
+    elif power and values.get("brightness") == 0:
+        raise CLIError("invalid_input", "Brightness 0 turns the light off; remove on")
+    return _resolve_step(values, args.device)
+
+
+def _resolve_step(values: dict[str, Any], selector: str | None) -> dict[str, Any]:
+    step = values.pop("brightness_step", None)
+    if step is None:
+        return values
+    state = _status(selector, auto_login=True).get("state", {})
+    current = state.get("brightness", 0) if state.get("on") else 0
+    if step < 0 and not current:
+        raise CLIError("light_off", "The light is already off")
+    # Stepping down dims; only an explicit 0 or off turns the light off.
+    values["brightness"] = max(1, min(100, current + step))
+    return values
+
+
 def _parse_cli_color(value: str) -> tuple[int, int, int]:
-    if _numeric_token(value):
+    if controls.is_number(value):
         raise CLIError("invalid_input", "Numeric values are brightness; prefix hexadecimal colors with #")
     try:
         return parse_rgb(value)
@@ -652,11 +693,12 @@ def dispatch(args: argparse.Namespace) -> dict[str, Any]:
         device = _device(args.device, auto_login=True)
         response = _request(command, device)
         return _result(command, device=device, response=response)
-    if command == "fade" and args.brightness in {"status", "cancel"}:
-        if args.duration_pos is not None or args.duration_flag is not None or args.wait:
+    if command == "fade" and args.settings[0].lower() in _FADE_ACTIONS:
+        action = _FADE_ACTIONS[args.settings[0].lower()]
+        if len(args.settings) > 1 or args.duration_flag is not None or args.wait:
             raise CLIError("invalid_input", "fade status/cancel does not accept a duration or --wait")
-        response = _request("fade-" + args.brightness, require_verified=False)
-        return _result("fade " + args.brightness, response=response)
+        response = _request("fade-" + action, require_verified=False)
+        return _result("fade " + action, response=response)
     native_command, values = _control_args(args)
     device = _device(args.device, auto_login=True)
     # Native fade deadlines retain the full ramp plus connection/readback
@@ -684,7 +726,7 @@ def _human_state(result: dict[str, Any]) -> str:
         rgb = tuple(state["rgb"])
         name = next((name for name, color in NAMED_COLORS.items() if color == rgb), None)
         bits.append(name if name is not None else format_rgb(state["rgb"]))
-    elif state.get("color_mode") == "white" and "white" in state: bits.append(f"white (tone {state['white']})")
+    elif state.get("color_mode") == "white" and "white" in state: bits.append(f"white (tone {state['white']}, 0 warm–100 cool)")
     return " · ".join(bits)
 
 

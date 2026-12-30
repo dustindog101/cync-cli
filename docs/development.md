@@ -39,6 +39,7 @@ the default helper/runtime unless `CYNC_HOME` is changed.
 
 ## Source map
 
+- `controls.py`: order-free power, brightness, color, white, and time words.
 - `cli.py`: parsing, everyday normalization, dispatch, fresh-response checks,
   human output and schema-version-1 JSON. `colors.py`: color/percent validation.
 - `config.py`: validated device metadata, default selection, private atomic writes.
@@ -85,6 +86,13 @@ start acceptance is separately labeled unverified.
 Verification is gated until after final writes; a matching earlier notification
 does not finish a fade. This establishes final reported state, not a recording
 of every physical light level during the ramp.
+
+While a readback is pending, the helper re-requests status every 0.7 seconds. If the
+bulb has answered since the final write but still differs after five seconds, the
+request fails with `STATE_MISMATCH`; silence keeps the full deadline. A plain status
+skips the write-settling delay. A directory watcher wakes the helper for new requests,
+with the 100 ms poll as fallback. Python repeats `status`, `info`, and `set` once after
+a dropped connection because they carry absolute values; it never repeats a fade.
 
 ## Fade invariants
 
