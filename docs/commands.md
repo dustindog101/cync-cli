@@ -4,6 +4,8 @@
 `cync fade --help` explains a command. Help also accepts nested paths, such as
 `cync scene save help` or `cync help scene save`. Alias help follows the underlying action:
 `cync help save` describes `scene save`, including its required name.
+`cync help colors` shows every color name with a swatch. Help is colored only in a
+terminal; pipes, `--json`, `NO_COLOR=1`, and `TERM=dumb` get plain text.
 
 ## Light selection and output
 
@@ -23,6 +25,20 @@
   this acknowledges acceptance, not completion. `fade status` returns the latest
   `operation` with its status and final verified state or error. JSON may contain device
   identities. `watch --json` emits a stream of JSON lines.
+
+## Returning before the light confirms
+
+When output is a terminal, commands that change the light are checked, queued, and
+return at once, printing what was requested (`Desk → 40% · red`), not a confirmed
+state. A background worker sends them in order with the usual readback verification.
+
+- A failure is printed once, by the next command without `--json`.
+- A queued command is skipped when the one right after it decides the same settings,
+  so `cync 10`, `cync 20`, `cync 30` typed quickly may go straight to 30%.
+- `cync status` and other commands that use the light wait for the queue first.
+  `cync stop` drops waiting commands and stops a fade; it cannot undo one already sent.
+- A command still waiting after two minutes is dropped and reported as failed.
+- `--wait`, `--json`, pipes, and scripts keep the verified result and exit status.
 
 ## Power, brightness, and color
 
@@ -55,7 +71,7 @@ Power, brightness, and color words combine in any order and ignore case. Giving
 one twice, or combining `off` with anything else, fails before device access. A
 number is brightness everywhere except directly after `white`, where the first
 number is tone (`cync 40 white` sets brightness 40). Steps read fresh status first
-and stop at 1%; only `0` or `off` turns the light off. An unsigned number is absolute.
+and stop at 5% (or the current level, if lower); only `0` or `off` turns the light off. An unsigned number is absolute.
 
 Brightness and white tone are integers 0–100. Tone runs from 0 (warmest) to 100
 (coolest) and is not Kelvin. `warm`, `neutral`, and `cool` are tones 0, 50, and 100.
@@ -69,7 +85,8 @@ quantizes reported RGB; small differences from requested channels are expected.
 Supported brightness levels can also depend on firmware: the bulb used in the
 2026-10-20 review reported 6% after requests for 1% or 2%, while 5% and 10%
 verified. Such a mismatch fails with `STATE_MISMATCH` after about five seconds,
-naming what the bulb reports; the CLI does not declare the requested level reached. This observation is not a universal minimum.
+naming what the bulb reports; the CLI does not declare the requested level reached. This observation is not a universal minimum. On 2026-12-29 the same bulb ignored 1–4% entirely and kept its
+previous brightness; 5% was the lowest accepted level.
 
 ## Fades
 
@@ -110,7 +127,7 @@ elapsed time. They use whole-percent steps at the original approximately 150 ms
 cadence through five minutes, including repeated rounded levels. Longer fades
 spread a maximum of 2000 steps out (300 ms at ten minutes). Fades never
 use off as an intermediate dim level. A positive fade from off starts at the
-bulb's minimum visible brightness; power-on may briefly restore a remembered level.
+lowest reliable brightness (5%, or a lower target); power-on may briefly restore a remembered level.
 
 Leave the Mac in Bluetooth range. The helper asks macOS to defer App Nap and
 idle sleep during the operation; closing the lid, forced sleep, radio loss, or

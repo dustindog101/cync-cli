@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import os
 import sys
 import tempfile
@@ -69,6 +70,11 @@ BASE_STATE = {"on": True, "brightness": 61, "color_mode": "rgb", "rgb": [73, 146
 
 class CLITests(unittest.TestCase):
     def setUp(self):
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        home_patcher = patch.dict(os.environ, {"CYNC_HOME": home.name})
+        home_patcher.start()
+        self.addCleanup(home_patcher.stop)
         self.config_patcher = patch.object(cli.config, "load_config", return_value={"schema_version": 1, "default": DEVICE["id"], "devices": [DEVICE]})
         self.config_patcher.start()
         self.addCleanup(self.config_patcher.stop)
@@ -113,8 +119,8 @@ class CLITests(unittest.TestCase):
     def test_root_help_is_short_but_command_help_keeps_advanced_flags(self):
         root = cli.build_parser().format_help()
         child = cli.build_parser()._subparsers._group_actions[0].choices["fade"].format_help()
-        self.assertIn("cync red [BRIGHTNESS]", root)
-        self.assertIn("cync use NAME|NUMBER", root)
+        self.assertIn("cync 40 red", root)
+        self.assertIn("cync use 2", root)
         self.assertIn("disconnect, shutdown", root)
         self.assertNotIn("{status,info", root)
         self.assertIn("--duration", child)
@@ -191,7 +197,7 @@ class CLITests(unittest.TestCase):
                 request.assert_not_called()
 
     def test_steps_are_relative_to_fresh_brightness_and_never_turn_off(self):
-        for argv, on, start, expected in ((["+10"], True, 40, 50), (["-10"], True, 40, 30), (["-90"], True, 40, 1),
+        for argv, on, start, expected in ((["+10"], True, 40, 50), (["-10"], True, 40, 30), (["-90"], True, 40, 5), (["-10"], True, 5, 5), (["-10"], True, 3, 3),
                                           (["brighter"], True, 90, 100), (["dimmer"], True, 40, 20), (["+10"], False, 0, 10)):
             calls = []
             def request(command, device=None, values=None, timeout=35):
@@ -215,6 +221,90 @@ class CLITests(unittest.TestCase):
             with patch.object(cli.backend, "request", side_effect=error) as request, redirect_stderr(StringIO()):
                 self.assertEqual(cli.main(argv), 2)
             request.assert_called_once()
+
+    def test_terminal_controls_return_before_the_light_is_contacted(self):
+        class Terminal(StringIO):
+            def isatty(self): return True
+        cases = (("40 red", {"brightness": 40, "rgb": [255, 0, 0]}, "Desk → 40% · red"), ("+10", {"brightness_step": 10}, "Desk → +10%"),
+                 ("toggle", {"toggle": True}, "Desk → toggle"), ("off", {"on": False}, "Desk → off"))
+        for text, values, shown in cases:
+            with self.subTest(text=text), patch.object(cli.backend, "request") as request, patch.object(cli.outbox, "start_worker") as worker, redirect_stdout(Terminal()) as output:
+                self.assertEqual(cli.main(text.split()), 0)
+                self.assertEqual(output.getvalue().strip(), shown)
+                request.assert_not_called()
+                worker.assert_called_once()
+                job = cli.outbox._take_next()
+                self.assertEqual((job["label"], job["device"], job["values"]), (text, DEVICE["id"], values))
+        ok = {"schema_version": 1, "ok": True, "verified": True, "state": BASE_STATE}
+        for argv in (["40", "red", "--wait"], ["40", "red", "--json"]):
+            with patch.object(cli.backend, "request", return_value=ok) as request, patch.object(cli.outbox, "start_worker") as worker, redirect_stdout(Terminal()):
+                self.assertEqual(cli.main(argv), 0)
+                request.assert_called_once()
+                worker.assert_not_called()
+        with patch.object(cli.outbox, "start_worker") as worker, redirect_stdout(Terminal()), redirect_stderr(StringIO()):
+            self.assertEqual(cli.main(["40", "60"]), 2)
+            worker.assert_not_called()
+
+    def test_status_follows_queued_commands_and_stop_drops_them(self):
+        calls = []
+        def request(command, device=None, values=None, timeout=35):
+            calls.append((command, values))
+            return {"schema_version": 1, "ok": True, "verified": True, "state": BASE_STATE, "operation": None}
+        job = {"label": "40", "device": DEVICE["id"], "command": "set", "values": {"brightness": 40}}
+        with patch.object(cli.backend, "request", side_effect=request), redirect_stdout(StringIO()):
+            cli.outbox.add(job)
+            cli.main(["status"])
+            self.assertEqual(calls, [("set", {"brightness": 40}), ("status", {})])
+            calls.clear(); cli.outbox.add(job)
+            cli.main(["stop"])
+            cli.main(["--drain-queue"])
+        self.assertEqual(calls, [("fade-cancel", {})])
+
+    def test_background_failure_is_reported_once_by_the_next_command(self):
+        cli.outbox.add({"label": "40 red", "device": DEVICE["id"], "command": "set", "values": {"brightness": 40}})
+        with patch.object(cli.backend, "request", side_effect=cli.backend.BackendError("TIMEOUT", "synthetic failure")):
+            self.assertEqual(cli.main(["--drain-queue"]), 0)
+        for expected in ("cync: earlier `cync 40 red` failed: synthetic failure\n", ""):
+            error = StringIO()
+            with redirect_stderr(error), redirect_stdout(StringIO()):
+                cli.main(["lights"])
+            self.assertEqual(error.getvalue(), expected)
+
+    def test_help_explains_every_word_you_can_type(self):
+        for topic in ("red", "warm", "40", "+10", "brighter", "#f00"):
+            with self.subTest(topic=topic):
+                self.assertIn("cync 40 red", cli._help_text(topic))
+        self.assertIn("lavender", cli._help_text("colors"))
+        self.assertEqual(cli._normalize_help(["40", "red", "help"]), ["help", "set"])
+
+    def test_help_color_never_changes_the_text(self):
+        parser = cli.build_parser()
+        topics = [None, *parser._subparsers._group_actions[0].choices, "scene save", "fade status", "auth login"]
+        for topic in topics:
+            with self.subTest(topic=topic):
+                plain = cli._help_text(topic.split() if topic else None)
+                self.assertNotIn("\033", plain)
+                self.assertLessEqual(max(map(len, plain.splitlines())), 100)
+                self.assertEqual(re.sub(r"\033\[[0-9;]*m", "", cli.style.paint(plain)), plain)
+        self.assertIn("██", cli.style.paint(cli._help_text("colors")))
+        self.assertLessEqual(max(map(len, cli._ROOT_HELP.splitlines())), 80)
+
+    def test_help_is_colored_only_on_a_terminal_that_wants_it(self):
+        class Terminal(StringIO):
+            def isatty(self):
+                return True
+        for argv in (["--help"], ["help"], ["help", "colors"], ["fade", "--help"]):
+            for stream, env, colored in ((Terminal(), {"TERM": "xterm-256color"}, True),
+                                         (Terminal(), {"TERM": "xterm", "NO_COLOR": "1"}, False),
+                                         (Terminal(), {"TERM": "dumb"}, False),
+                                         (StringIO(), {"TERM": "xterm-256color"}, False)):
+                with self.subTest(argv=argv, env=env, colored=colored), patch.dict(cli.style.os.environ, env, clear=True), \
+                        patch.object(cli.outbox, "take_failure", return_value=None), redirect_stdout(stream):
+                    try:
+                        cli.main(argv)
+                    except SystemExit as done:
+                        self.assertEqual(done.code, 0)
+                    self.assertEqual("\033[" in stream.getvalue(), colored)
 
     def test_stop_and_version(self):
         self.assertEqual(cli._normalize_shortcuts(["stop"]), ["fade", "cancel"])

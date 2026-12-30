@@ -24,6 +24,8 @@ Read [README.md](README.md), [the command reference](docs/commands.md), and
 
 - Keep everyday commands short; advanced options belong in command help/docs.
   Preserve explicit commands, aliases, and the schema-version-1 JSON envelope.
+- Write help as plain text. `style.py` colors it only for a terminal and must never
+  change its wording or layout, so pipes and `--json` stay plain.
 - Brightness zero means off. Color shortcuts power on first; explicit color and
   white-level operations preserve power. Power-on must precede brightness writes
   because the bulb can restore its old brightness when turned on.
@@ -34,6 +36,10 @@ Read [README.md](README.md), [the command reference](docs/commands.md), and
   observers and explicit white/RGB-only controls must not stop the ramp;
   brightness/power controls supersede it and invalidate delayed callbacks. Persist the latest operation privately; protect restore
   brightness from intermediate observer reports.
+- `outbox.py` queues terminal commands. Only an interactive terminal returns early;
+  `--json`, `--wait`, and non-terminal output must stay verified. Print a queued
+  request as requested, never as confirmed. Skip a queued job only when the next one
+  decides everything it did; `off` does not decide color or brightness.
 - `controls.py` owns the order-free words shared by shortcuts, `set`, and `fade`.
   Add vocabulary there, not as argv special cases in `cli.py`. A number after
   `white` is tone; elsewhere it is brightness.

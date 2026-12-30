@@ -39,6 +39,9 @@ the default helper/runtime unless `CYNC_HOME` is changed.
 
 ## Source map
 
+- `outbox.py`: private ordered queue (`queue/`, `queue.lock`, `last-failure.json`). A
+  detached `--drain-queue` process runs jobs through the normal verified path. Workers
+  and foreground light commands share one lock, so nothing overtakes the queue.
 - `controls.py`: order-free power, brightness, color, white, and time words.
 - `cli.py`: parsing, everyday normalization, dispatch, fresh-response checks,
   human output and schema-version-1 JSON. `colors.py`: color/percent validation.
@@ -113,7 +116,8 @@ Longer ramps spread up to 2000 steps out, reaching 300 ms at ten minutes.
 Each callback interpolates from **elapsed monotonic time**, catching up if a
 callback is delayed. Repeated rounded levels are still written at the normal
 cadence, preserving the original stepping behavior. Positive
-intermediate levels are at least 1; off is sent only at a zero target's completion.
+intermediate levels are at least 5, or the endpoint if that is lower, because the
+tested bulb ignores 1–4% and would hold its old brightness; off is sent only at a zero target's completion.
 The final target is explicitly sent, then a 400 ms settling delay precedes a fresh
 status query. No verified completion is recorded until that state matches.
 Background fades acknowledge `accepted: true, verified: false, operation_id`

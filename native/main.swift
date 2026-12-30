@@ -159,6 +159,8 @@ class Helper:NSObject,NSApplicationDelegate,CBCentralManagerDelegate,CBPeriphera
     var latestFadeStatus:[String:Any]?
     var nextQueryAt=0.0,mailboxWatcher:DispatchSourceFileSystemObject?
     static let requeryInterval=0.7,mismatchLimit=5.0
+    /// Levels below this can be ignored by the bulb, which would hold a fade at its old brightness.
+    static let dimmestReliable=5
 
     var jobID:String { job?["request_id"] as? String ?? "" }
     var node:Int { profile["node"] as? Int ?? 0 }
@@ -755,6 +757,8 @@ class Helper:NSObject,NSApplicationDelegate,CBCentralManagerDelegate,CBPeriphera
             if wasOff { after(0.15) { if self.fadeGeneration==currentFadeGen,self.activeFade?.look.isEmpty==false { _=self.send(0xe2,color.payload) } } }
             else { _=send(0xe2,color.payload) }
         }
+        // An endpoint below the reliable level stays reachable for bulbs that support it.
+        let floor=[start,desired].filter { $0>0 }.reduce(Self.dimmestReliable,min)
         fadeTimer=Timer.scheduledTimer(withTimeInterval:duration/Double(steps),repeats:true) { timer in
             guard self.fadeGeneration==currentFadeGen else { timer.invalidate(); return }
             let progress=min(1,max(0,(ProcessInfo.processInfo.systemUptime-started)/duration))
@@ -773,7 +777,7 @@ class Helper:NSObject,NSApplicationDelegate,CBCentralManagerDelegate,CBPeriphera
                     }
                 }
             } else if start>0 || desired>0 {
-                let b=max(1,min(100,Int((Double(start)+Double(desired-start)*progress).rounded())))
+                let b=max(floor,min(100,Int((Double(start)+Double(desired-start)*progress).rounded())))
                 _=self.send(0xd2,[UInt8(b)])
             }
         }

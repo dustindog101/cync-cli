@@ -200,3 +200,25 @@ The first connection took 5.77s before and 8.09s after, one sample each; this ch
 does not address connection time. Lost-report, mismatch, and fade-with-color behavior
 is covered by native tests with synthetic reports. Visible color, off-to-on, and
 mismatch cases were not run on hardware for this change.
+
+## Terminal commands return before confirmation (2026-12-29)
+
+Installed CLI in a pseudo-terminal, connection released first, five commands in a row
+resending the current values: the prompt returned in 0.08–0.09s each. The following
+`cync status` waited 5.40s for reconnection and the queue, then verified the unchanged
+state. The same command with `--wait` took 1.35s once connected. No worker, queued file,
+or failure record remained. Ordering, skipping, expiry, and failure reporting are
+covered by offline tests; a real background failure was not provoked on hardware.
+
+## Visible hardware run and low-level fix (2026-12-29)
+
+With the owner's permission, the installed CLI changed the real bulb and independent
+status checked each result: red at 40%, warm at 80%, a -10 step, three quick commands,
+`40 red` / `off` / `on`, off, a 3-second cool fade from off, and `cync stop` mid-fade.
+All verified, with prompts back in 0.08–0.09s and results settled in 1.8–3.1s.
+
+The run found that this bulb ignores brightness 1–4% and keeps its old level. A 40%
+fade over 20 seconds from off therefore sat at the remembered 80% for about 2.4 seconds,
+and stepping down from 10% failed. Ramps and steps now stop at 5% unless the endpoint
+is lower. Direct requests for 1–4% still fail with `STATE_MISMATCH`, in about 5.9s.
+Repeating both cases after the fix is recorded in PR #4. The starting state was restored.
