@@ -69,6 +69,11 @@ BASE_STATE = {"on": True, "brightness": 61, "color_mode": "rgb", "rgb": [73, 146
 
 class CLITests(unittest.TestCase):
     def setUp(self):
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        home_patcher = patch.dict(os.environ, {"CYNC_HOME": home.name})
+        home_patcher.start()
+        self.addCleanup(home_patcher.stop)
         self.config_patcher = patch.object(cli.config, "load_config", return_value={"schema_version": 1, "default": DEVICE["id"], "devices": [DEVICE]})
         self.config_patcher.start()
         self.addCleanup(self.config_patcher.stop)
@@ -113,8 +118,8 @@ class CLITests(unittest.TestCase):
     def test_root_help_is_short_but_command_help_keeps_advanced_flags(self):
         root = cli.build_parser().format_help()
         child = cli.build_parser()._subparsers._group_actions[0].choices["fade"].format_help()
-        self.assertIn("cync red [BRIGHTNESS]", root)
-        self.assertIn("cync use NAME|NUMBER", root)
+        self.assertIn("cync 40 red", root)
+        self.assertIn("cync use 2", root)
         self.assertIn("disconnect, shutdown", root)
         self.assertNotIn("{status,info", root)
         self.assertIn("--duration", child)
@@ -215,6 +220,61 @@ class CLITests(unittest.TestCase):
             with patch.object(cli.backend, "request", side_effect=error) as request, redirect_stderr(StringIO()):
                 self.assertEqual(cli.main(argv), 2)
             request.assert_called_once()
+
+    def test_terminal_controls_return_before_the_light_is_contacted(self):
+        class Terminal(StringIO):
+            def isatty(self): return True
+        cases = (("40 red", {"brightness": 40, "rgb": [255, 0, 0]}, "Desk → 40% · red"), ("+10", {"brightness_step": 10}, "Desk → +10%"),
+                 ("toggle", {"toggle": True}, "Desk → toggle"), ("off", {"on": False}, "Desk → off"))
+        for text, values, shown in cases:
+            with self.subTest(text=text), patch.object(cli.backend, "request") as request, patch.object(cli.outbox, "start_worker") as worker, redirect_stdout(Terminal()) as output:
+                self.assertEqual(cli.main(text.split()), 0)
+                self.assertEqual(output.getvalue().strip(), shown)
+                request.assert_not_called()
+                worker.assert_called_once()
+                job = cli.outbox._take_next()
+                self.assertEqual((job["label"], job["device"], job["values"]), (text, DEVICE["id"], values))
+        ok = {"schema_version": 1, "ok": True, "verified": True, "state": BASE_STATE}
+        for argv in (["40", "red", "--wait"], ["40", "red", "--json"]):
+            with patch.object(cli.backend, "request", return_value=ok) as request, patch.object(cli.outbox, "start_worker") as worker, redirect_stdout(Terminal()):
+                self.assertEqual(cli.main(argv), 0)
+                request.assert_called_once()
+                worker.assert_not_called()
+        with patch.object(cli.outbox, "start_worker") as worker, redirect_stdout(Terminal()), redirect_stderr(StringIO()):
+            self.assertEqual(cli.main(["40", "60"]), 2)
+            worker.assert_not_called()
+
+    def test_status_follows_queued_commands_and_stop_drops_them(self):
+        calls = []
+        def request(command, device=None, values=None, timeout=35):
+            calls.append((command, values))
+            return {"schema_version": 1, "ok": True, "verified": True, "state": BASE_STATE, "operation": None}
+        job = {"label": "40", "device": DEVICE["id"], "command": "set", "values": {"brightness": 40}}
+        with patch.object(cli.backend, "request", side_effect=request), redirect_stdout(StringIO()):
+            cli.outbox.add(job)
+            cli.main(["status"])
+            self.assertEqual(calls, [("set", {"brightness": 40}), ("status", {})])
+            calls.clear(); cli.outbox.add(job)
+            cli.main(["stop"])
+            cli.main(["--drain-queue"])
+        self.assertEqual(calls, [("fade-cancel", {})])
+
+    def test_background_failure_is_reported_once_by_the_next_command(self):
+        cli.outbox.add({"label": "40 red", "device": DEVICE["id"], "command": "set", "values": {"brightness": 40}})
+        with patch.object(cli.backend, "request", side_effect=cli.backend.BackendError("TIMEOUT", "synthetic failure")):
+            self.assertEqual(cli.main(["--drain-queue"]), 0)
+        for expected in ("cync: earlier `cync 40 red` failed: synthetic failure\n", ""):
+            error = StringIO()
+            with redirect_stderr(error), redirect_stdout(StringIO()):
+                cli.main(["lights"])
+            self.assertEqual(error.getvalue(), expected)
+
+    def test_help_explains_every_word_you_can_type(self):
+        for topic in ("red", "warm", "40", "+10", "brighter", "#f00"):
+            with self.subTest(topic=topic):
+                self.assertIn("cync 40 red", cli._help_text(topic))
+        self.assertIn("lavender", cli._help_text("colors"))
+        self.assertEqual(cli._normalize_help(["40", "red", "help"]), ["help", "set"])
 
     def test_stop_and_version(self):
         self.assertEqual(cli._normalize_shortcuts(["stop"]), ["fade", "cancel"])

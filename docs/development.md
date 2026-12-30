@@ -39,6 +39,9 @@ the default helper/runtime unless `CYNC_HOME` is changed.
 
 ## Source map
 
+- `outbox.py`: private ordered queue (`queue/`, `queue.lock`, `last-failure.json`). A
+  detached `--drain-queue` process runs jobs through the normal verified path. Workers
+  and foreground light commands share one lock, so nothing overtakes the queue.
 - `controls.py`: order-free power, brightness, color, white, and time words.
 - `cli.py`: parsing, everyday normalization, dispatch, fresh-response checks,
   human output and schema-version-1 JSON. `colors.py`: color/percent validation.

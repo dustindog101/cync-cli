@@ -24,6 +24,20 @@
   `operation` with its status and final verified state or error. JSON may contain device
   identities. `watch --json` emits a stream of JSON lines.
 
+## Returning before the light confirms
+
+When output is a terminal, commands that change the light are checked, queued, and
+return at once, printing what was requested (`Desk → 40% · red`), not a confirmed
+state. A background worker sends them in order with the usual readback verification.
+
+- A failure is printed once, by the next command without `--json`.
+- A queued command is skipped when the one right after it decides the same settings,
+  so `cync 10`, `cync 20`, `cync 30` typed quickly may go straight to 30%.
+- `cync status` and other commands that use the light wait for the queue first.
+  `cync stop` drops waiting commands and stops a fade; it cannot undo one already sent.
+- A command still waiting after two minutes is dropped and reported as failed.
+- `--wait`, `--json`, pipes, and scripts keep the verified result and exit status.
+
 ## Power, brightness, and color
 
 ```sh

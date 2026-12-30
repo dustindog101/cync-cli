@@ -200,3 +200,12 @@ The first connection took 5.77s before and 8.09s after, one sample each; this ch
 does not address connection time. Lost-report, mismatch, and fade-with-color behavior
 is covered by native tests with synthetic reports. Visible color, off-to-on, and
 mismatch cases were not run on hardware for this change.
+
+## Terminal commands return before confirmation (2026-12-29)
+
+Installed CLI in a pseudo-terminal, connection released first, five commands in a row
+resending the current values: the prompt returned in 0.08–0.09s each. The following
+`cync status` waited 5.40s for reconnection and the queue, then verified the unchanged
+state. The same command with `--wait` took 1.35s once connected. No worker, queued file,
+or failure record remained. Ordering, skipping, expiry, and failure reporting are
+covered by offline tests; a real background failure was not provoked on hardware.

@@ -52,6 +52,10 @@ See [all commands and fade limits](docs/commands.md).
 
 Commands use the last-selected light profile. `cync` with no arguments shows its status when a profile is configured, or a setup hint with a link to help when no light is paired. Use `cync login` for a fresh setup; control commands can prompt for setup when no profile is configured.
 
+At a terminal, commands that change the light return right away and finish in order in
+the background. If one fails, the next `cync` command says so. Add `--wait` to wait for
+the light to confirm; scripts, pipes, and `--json` always wait for a set to verify.
+
 ## More options
 
 `cync --help` shows the commands; `cync COMMAND --help` explains their options. Existing explicit commands and flags still work. `cync set ...` combines settings, `--device NAME` targets a profile for one command, and `--json` returns structured output for scripts. `cync scan`, `info`, `watch`, `doctor`, and `test` help discover and diagnose lights; `test` restores the starting state when it finishes.
