@@ -8,17 +8,21 @@ NAMED_COLORS: dict[str, tuple[int, int, int]] = {
     "red": (255, 0, 0),
     "orange": (255, 96, 0),
     "amber": (255, 160, 0),
+    "gold": (255, 200, 0),
     "yellow": (255, 255, 0),
     "lime": (128, 255, 0),
     "green": (0, 255, 0),
     "mint": (0, 255, 160),
     "cyan": (0, 255, 255),
+    "turquoise": (0, 220, 200),
     "teal": (0, 128, 128),
     "blue": (0, 0, 255),
     "indigo": (75, 0, 130),
     "violet": (128, 0, 255),
     "purple": (180, 0, 255),
     "magenta": (255, 0, 255),
+    "lavender": (180, 128, 255),
+    "coral": (255, 96, 64),
     "pink": (255, 48, 128),
     "warm-white": (255, 180, 96),
     "daylight": (180, 220, 255),
@@ -27,10 +31,12 @@ NAMED_COLORS: dict[str, tuple[int, int, int]] = {
 
 
 def parse_rgb(value: str) -> tuple[int, int, int]:
-    """Parse #RRGGBB, RRGGBB, or comma-separated decimal channels."""
+    """Parse #RRGGBB, #RGB, RRGGBB, or comma-separated decimal channels."""
     text = value.strip().lower()
     if text in NAMED_COLORS:
         return NAMED_COLORS[text]
+    if re.fullmatch(r"#[0-9a-f]{3}", text):
+        text = "#" + "".join(digit * 2 for digit in text[1:])
     if text.startswith("#"):
         text = text[1:]
     if re.fullmatch(r"[0-9a-f]{6}", text):
@@ -47,8 +53,8 @@ def parse_rgb(value: str) -> tuple[int, int, int]:
 
 def parse_percent(value: str, *, name: str = "value") -> int:
     try:
-        number = float(value)
-    except (TypeError, ValueError) as exc:
+        number = float(value.removesuffix("%"))
+    except (AttributeError, TypeError, ValueError) as exc:
         raise ValueError(f"{name} must be a number from 0 to 100") from exc
     if not 0 <= number <= 100:
         raise ValueError(f"{name} must be from 0 to 100")

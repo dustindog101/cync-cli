@@ -21,7 +21,12 @@ The installer puts `cync` in `~/.local/bin`; add it to PATH if needed. The Swift
 
 ```sh
 cync red 100           # red at full brightness; color shortcuts turn the light on
+cync 40 red            # same settings in any order; so does cync on red 40
+cync warm 40           # warm white at 40%; also cool and neutral
 cync 35                # set brightness; 0 turns the light off
+cync +10               # step brightness up or down (also brighter, dimmer)
+cync red 40 5s         # fade to 40% red over 5 seconds
+cync stop              # stop a running fade
 cync off
 cync fade 70 8         # fade to 70% over 8 seconds (default: 2 seconds)
 cync fade 70 1m        # fade to 70% over one minute

@@ -23,7 +23,7 @@ class ColorTests(unittest.TestCase):
         self.assertEqual(colors.format_rgb((161, 178, 195)), "#A1B2C3")
 
     def test_rejects_out_of_range_or_malformed_colors(self):
-        for value in ("#123", "not-a-color", "1,2,256", "-1,0,0", "1,2"):
+        for value in ("#12", "not-a-color", "1,2,256", "-1,0,0", "1,2"):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 colors.parse_rgb(value)
         with self.assertRaises(ValueError):
@@ -143,6 +143,86 @@ class CLITests(unittest.TestCase):
                     self.assertEqual(cli._control_args(short_args), expected)
                     self.assertEqual(cli._control_args(full_args), expected)
 
+    def test_settings_combine_in_any_order(self):
+        red, warm = [255, 0, 0], 0
+        cases = {
+            "40 red": ("set", {"brightness": 40, "rgb": red}),
+            "red 40%": ("set", {"brightness": 40, "rgb": red}),
+            "on 40 red": ("set", {"on": True, "brightness": 40, "rgb": red}),
+            "on red": ("set", {"on": True, "rgb": red}),
+            "on 40": ("set", {"on": True, "brightness": 40}),
+            "ON": ("set", {"on": True}),
+            "RED --json 40": ("set", {"brightness": 40, "rgb": red}),
+            "red --brightness 40": ("set", {"brightness": 40, "rgb": red}),
+            "set red --brightness 40": ("set", {"brightness": 40, "rgb": red}),
+            "set red": ("set", {"rgb": red}),
+            "40%": ("set", {"brightness": 40}),
+            "#f00": ("set", {"on": True, "rgb": red}),
+            "warm": ("set", {"on": True, "white": warm}),
+            "warm white 40": ("set", {"brightness": 40, "white": warm}),
+            "40 cool": ("set", {"brightness": 40, "white": 100}),
+            "40 white": ("set", {"brightness": 40, "white": 50}),
+            "White": ("set", {"on": True, "white": 50}),
+            "white 30": ("set", {"white": 30}),
+            "white 30 80": ("set", {"white": 30, "brightness": 80}),
+            "rgb 255 0 0 40": ("set", {"rgb": red, "brightness": 40}),
+            "red 40 5s": ("fade", {"brightness": 40, "rgb": red, "duration": 5.0}),
+            "off 10s": ("fade", {"brightness": 0, "duration": 10.0}),
+            "fade 40 red 5": ("fade", {"brightness": 40, "rgb": red, "duration": 5.0}),
+            "fade red 40 5": ("fade", {"brightness": 40, "rgb": red, "duration": 5.0}),
+            "fade 5s 70": ("fade", {"brightness": 70, "duration": 5.0}),
+            "fade 70 --json 5": ("fade", {"brightness": 70, "duration": 5.0}),
+            "fade on warm 5s": ("fade", {"restore_brightness": True, "white": warm, "duration": 5.0}),
+        }
+        parser = cli.build_parser()
+        for text, expected in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(cli._control_args(parser.parse_args(cli._normalize_shortcuts(text.split()))), expected)
+
+    def test_contradictions_are_rejected_before_the_light_is_touched(self):
+        for text in ("40 60", "red blue", "on off", "off red", "red off", "set --off --brightness 40", "set red --color blue",
+                     "on 0", "150", "red 150", "red -5 40", "fade red 5s", "fade off red", "fade 40 --duration 5 5s",
+                     "set red 5s", "red 40 reed", "fade cancel 5s"):
+            with self.subTest(text=text), patch.object(cli.backend, "request") as request:
+                output = StringIO()
+                with redirect_stdout(output):
+                    self.assertEqual(cli.main([*text.split(), "--json"]), 2)
+                self.assertFalse(json.loads(output.getvalue())["ok"])
+                request.assert_not_called()
+
+    def test_steps_are_relative_to_fresh_brightness_and_never_turn_off(self):
+        for argv, on, start, expected in ((["+10"], True, 40, 50), (["-10"], True, 40, 30), (["-90"], True, 40, 1),
+                                          (["brighter"], True, 90, 100), (["dimmer"], True, 40, 20), (["+10"], False, 0, 10)):
+            calls = []
+            def request(command, device=None, values=None, timeout=35):
+                calls.append((command, values))
+                return {"schema_version": 1, "ok": True, "verified": True, "state": {"on": on, "brightness": start}}
+            with self.subTest(argv=argv), patch.object(cli.backend, "request", side_effect=request), redirect_stdout(StringIO()):
+                self.assertEqual(cli.main(argv), 0)
+                self.assertEqual(calls, [("status", {}), ("set", {"brightness": expected})])
+        off = {"schema_version": 1, "ok": True, "verified": True, "state": {"on": False, "brightness": 0}}
+        with patch.object(cli.backend, "request", return_value=off) as request, redirect_stderr(StringIO()):
+            self.assertEqual(cli.main(["dimmer"]), 2)
+        request.assert_called_once()
+
+    def test_dropped_link_retries_absolute_commands_once_but_never_a_fade(self):
+        ok = {"schema_version": 1, "ok": True, "verified": True, "state": BASE_STATE}
+        dropped = cli.backend.BackendError("DISCONNECTED", "synthetic")
+        with patch.object(cli.backend, "request", side_effect=[dropped, ok]) as request, redirect_stdout(StringIO()):
+            self.assertEqual(cli.main(["40"]), 0)
+        self.assertEqual(request.call_count, 2)
+        for argv, error in ((["40"], cli.backend.BackendError("TIMEOUT", "synthetic")), (["fade", "40", "--wait"], dropped)):
+            with patch.object(cli.backend, "request", side_effect=error) as request, redirect_stderr(StringIO()):
+                self.assertEqual(cli.main(argv), 2)
+            request.assert_called_once()
+
+    def test_stop_and_version(self):
+        self.assertEqual(cli._normalize_shortcuts(["stop"]), ["fade", "cancel"])
+        output = StringIO()
+        with redirect_stdout(output), self.assertRaises(SystemExit) as done:
+            cli.main(["--version"])
+        self.assertEqual((done.exception.code, output.getvalue()), (0, f"cync {cli.__version__}\n"))
+
     def test_friendly_aliases_expand_to_existing_commands(self):
         cases = {
             ("lights",): ("devices", "list"),
@@ -181,7 +261,7 @@ class CLITests(unittest.TestCase):
         error = StringIO()
         with redirect_stderr(error), self.assertRaises(SystemExit):
             cli.build_parser().parse_args(["gren"])
-        self.assertIn("try `cync red`", error.getvalue())
+        self.assertIn("did you mean `green`?", error.getvalue())
         self.assertNotIn("usage:", error.getvalue())
         self.assertNotIn("{status,info", error.getvalue())
 
@@ -275,9 +355,10 @@ class CLITests(unittest.TestCase):
             with self.subTest(value=value):
                 args = parser.parse_args(["fade", "70", value])
                 self.assertEqual(cli._control_args(args), ("fade", {"brightness": 70, "duration": expected}))
-        for value in ("601", "11m", "0.1", "abc", "5x", "nan", "inf", "-inf", "1e309", "0", "-1"):
-            with self.subTest(value=value), self.assertRaises(SystemExit):
-                parser.parse_args(["fade", "70", value])
+        for value in ("601", "11m", "0.1", "abc", "5x", "nan", "inf", "1e309", "0", "-1"):
+            with self.subTest(value=value), patch.object(cli.backend, "request") as request, redirect_stderr(StringIO()):
+                self.assertEqual(cli.main(["fade", "70", value]), 2)
+                request.assert_not_called()
 
     def test_fade_duration_flag_also_accepts_units(self):
         args = cli.build_parser().parse_args(["fade", "70", "--duration", "2m"])

@@ -167,7 +167,7 @@ def request(command: str, device: dict | None = None, values: dict | None = None
             try:
                 result = json.loads(response.read_text())
             except (FileNotFoundError, json.JSONDecodeError):
-                time.sleep(0.1)
+                time.sleep(0.02)
                 continue
             if result.get("request_id") != request_id:
                 raise BackendError("PROTOCOL_ERROR", "Helper returned an unrelated response.")

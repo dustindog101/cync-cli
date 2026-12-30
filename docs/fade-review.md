@@ -185,3 +185,18 @@ Hardware coverage here is short ramps and bounded interruption/control tests.
 Five-/ten-minute cadence remains synthetic coverage; no new full ten-minute radio
 run or visual smoothness measurement was performed. Whole-percent firmware levels
 can remain visible. CI status is separate from these local and installed checks.
+
+## Any-order controls and faster readback (2026-12-29)
+
+Compared the installed `fa33515` with this change on the same connected bulb, eight
+runs each. Every write resent the light's current values, so nothing visibly changed.
+
+| Command | Before (median, range) | After (median, range) | Verified |
+| --- | --- | --- | --- |
+| `status` | 0.98s (0.95–1.06) | 0.53s (0.23–0.73) | 8/8, 8/8 |
+| same-value `set` | 1.48s (1.37–1.51) | 1.40s (1.37–1.43) | 8/8, 8/8 |
+
+The first connection took 5.77s before and 8.09s after, one sample each; this change
+does not address connection time. Lost-report, mismatch, and fade-with-color behavior
+is covered by native tests with synthetic reports. Visible color, off-to-on, and
+mismatch cases were not run on hardware for this change.
