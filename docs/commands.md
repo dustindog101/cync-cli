@@ -69,7 +69,7 @@ Power, brightness, and color words combine in any order and ignore case. Giving
 one twice, or combining `off` with anything else, fails before device access. A
 number is brightness everywhere except directly after `white`, where the first
 number is tone (`cync 40 white` sets brightness 40). Steps read fresh status first
-and stop at 1%; only `0` or `off` turns the light off. An unsigned number is absolute.
+and stop at 5% (or the current level, if lower); only `0` or `off` turns the light off. An unsigned number is absolute.
 
 Brightness and white tone are integers 0–100. Tone runs from 0 (warmest) to 100
 (coolest) and is not Kelvin. `warm`, `neutral`, and `cool` are tones 0, 50, and 100.
@@ -83,7 +83,8 @@ quantizes reported RGB; small differences from requested channels are expected.
 Supported brightness levels can also depend on firmware: the bulb used in the
 2026-10-20 review reported 6% after requests for 1% or 2%, while 5% and 10%
 verified. Such a mismatch fails with `STATE_MISMATCH` after about five seconds,
-naming what the bulb reports; the CLI does not declare the requested level reached. This observation is not a universal minimum.
+naming what the bulb reports; the CLI does not declare the requested level reached. This observation is not a universal minimum. On 2026-12-29 the same bulb ignored 1–4% entirely and kept its
+previous brightness; 5% was the lowest accepted level.
 
 ## Fades
 
@@ -124,7 +125,7 @@ elapsed time. They use whole-percent steps at the original approximately 150 ms
 cadence through five minutes, including repeated rounded levels. Longer fades
 spread a maximum of 2000 steps out (300 ms at ten minutes). Fades never
 use off as an intermediate dim level. A positive fade from off starts at the
-bulb's minimum visible brightness; power-on may briefly restore a remembered level.
+lowest reliable brightness (5%, or a lower target); power-on may briefly restore a remembered level.
 
 Leave the Mac in Bluetooth range. The helper asks macOS to defer App Nap and
 idle sleep during the operation; closing the lid, forced sleep, radio loss, or

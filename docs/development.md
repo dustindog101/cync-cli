@@ -116,7 +116,8 @@ Longer ramps spread up to 2000 steps out, reaching 300 ms at ten minutes.
 Each callback interpolates from **elapsed monotonic time**, catching up if a
 callback is delayed. Repeated rounded levels are still written at the normal
 cadence, preserving the original stepping behavior. Positive
-intermediate levels are at least 1; off is sent only at a zero target's completion.
+intermediate levels are at least 5, or the endpoint if that is lower, because the
+tested bulb ignores 1–4% and would hold its old brightness; off is sent only at a zero target's completion.
 The final target is explicitly sent, then a 400 ms settling delay precedes a fresh
 status query. No verified completion is recorded until that state matches.
 Background fades acknowledge `accepted: true, verified: false, operation_id`

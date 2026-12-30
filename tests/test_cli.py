@@ -196,7 +196,7 @@ class CLITests(unittest.TestCase):
                 request.assert_not_called()
 
     def test_steps_are_relative_to_fresh_brightness_and_never_turn_off(self):
-        for argv, on, start, expected in ((["+10"], True, 40, 50), (["-10"], True, 40, 30), (["-90"], True, 40, 1),
+        for argv, on, start, expected in ((["+10"], True, 40, 50), (["-10"], True, 40, 30), (["-90"], True, 40, 5), (["-10"], True, 5, 5), (["-10"], True, 3, 3),
                                           (["brighter"], True, 90, 100), (["dimmer"], True, 40, 20), (["+10"], False, 0, 10)):
             calls = []
             def request(command, device=None, values=None, timeout=35):

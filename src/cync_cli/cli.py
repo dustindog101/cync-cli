@@ -568,6 +568,9 @@ def _fade_values(args: argparse.Namespace) -> dict[str, Any]:
     return values
 
 
+_DIMMEST_RELIABLE = 5  # The tested bulb ignores 1-4%. Explicit levels are still sent as asked.
+
+
 def _resolve_relative(values: dict[str, Any], device: dict[str, Any]) -> dict[str, Any]:
     """Turn a toggle or step into absolute values using fresh status."""
     if not values.keys() & {"toggle", "brightness_step"}:
@@ -580,8 +583,9 @@ def _resolve_relative(values: dict[str, Any], device: dict[str, Any]) -> dict[st
     current = state.get("brightness", 0) if state.get("on") else 0
     if step < 0 and not current:
         raise CLIError("light_off", "The light is already off")
-    # Stepping down dims; only an explicit 0 or off turns the light off.
-    values["brightness"] = max(1, min(100, current + step))
+    # Stepping down dims to the lowest level bulbs reliably accept, never off or back up.
+    lowest = min(current, _DIMMEST_RELIABLE) if step < 0 else 1
+    values["brightness"] = max(lowest, min(100, current + step))
     return values
 
 

@@ -455,6 +455,19 @@ do {
     _=deliver(helper,"set",["white":80])
     check(helper.activeFade != nil && helper.activeFade!.look.isEmpty,"a new color during a fade replaces the fade's color target")
 }
+// Some bulbs ignore 1-4%, so a ramp must not spend its first seconds sending them.
+do {
+    for (start,target,lowest) in [(0,40,5),(40,0,5),(0,2,2),(3,40,3)] {
+        let helper=FadeFixture(); defer { helper.stop() }
+        helper.start(start,target,30)
+        helper.fadeTimer?.fire()
+        let first=helper.writes.first { $0.0==0xd2 }?.1.first
+        check(first==UInt8(start==40 ? 40:lowest),"fade \(start) to \(target) starts at a level the bulb accepts")
+    }
+    let helper=FadeFixture(); defer { helper.stop() }
+    helper.start(6,0,0.6); waitForQuery(helper)
+    check(!helper.writes.contains { $0.0==0xd2 && $0.1[0]<5 },"fade to off holds the lowest accepted level until off")
+}
 // A new request file is handled without waiting for the poll timer.
 do {
     let helper=FadeFixture(); defer { helper.mailboxWatcher?.cancel(); helper.stop() }
