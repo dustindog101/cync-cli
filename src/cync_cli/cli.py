@@ -8,7 +8,7 @@ import sys
 import time
 from typing import Any
 
-from . import __version__, auth, backend, config, controls, outbox
+from . import __version__, auth, backend, config, controls, outbox, style
 from .colors import NAMED_COLORS, format_rgb, parse_percent, parse_rgb
 from . import scenes as scene_store
 
@@ -21,35 +21,45 @@ class CLIError(Exception):
 
 
 _ROOT_HELP = """\
-usage: cync [SETTINGS | COMMAND] [--wait] [--json] [--device NAME]
+cync: control your Cync lights from the terminal
 
-Set the light: say what you want, in any order
-  cync red                 color by name, or '#33AAFF'
+Say what you want, in any order
+  cync red                 a color by name, or '#33AAFF'
   cync 40                  brightness 0-100; 0 is off
   cync 40 red              both at once
   cync warm 40             warm, neutral, or cool white
-  cync +10 | -10           a bit brighter or dimmer (also: brighter, dimmer)
-  cync on | off | toggle
+  cync +10                 a bit brighter; -10 is dimmer
+  cync on                  also: off, toggle
 
-Fade: add a time
+Add a time to fade
   cync red 40 5s           fade to 40% red over 5 seconds
   cync off 10m             fade out over 10 minutes (the maximum)
   cync fade on 1m          fade back to the previous brightness
   cync stop                stop fading and drop waiting commands
 
-Check, save, and switch
+Save a look
+  cync save evening        save how the light looks now
+  cync scene evening       bring it back
+  cync scenes              list saved looks
+
+Your lights
   cync status              what the light reports right now
-  cync save evening        save the current look
-  cync scene evening       bring it back (list them with: cync scenes)
   cync lights              list your lights
   cync use 2               choose a light by number or name
   cync login               import lights from your Cync account
 
-Commands return right away and finish in the background, in order. If one fails,
-the next command says so. Add --wait to wait for the light to confirm.
+Options
+  --wait                   wait until the light confirms the change
+  --device NAME            use another light for this command only
+  --json                   structured output for scripts
 
-More: brightness, color, rgb, white, set, fade, info, scan, watch, doctor, test, disconnect, shutdown, devices, auth
-Details: cync help fade, cync help colors, cync help white
+More commands
+  Exact control            brightness, color, rgb, white, set, fade
+  Look closer              info, scan, watch, devices, auth
+  Fix problems             doctor, test, disconnect, shutdown
+
+Commands return right away and finish in order. If one fails, the next says so.
+See every color with `cync help colors`, or any command with `cync help fade`.
 """
 
 
@@ -79,7 +89,32 @@ class CLIArgumentParser(argparse.ArgumentParser):
     def format_help(self):
         if getattr(self, "_concise_root_help", False):
             return _ROOT_HELP
-        return super().format_help()
+        return super().format_help().replace("\n  COMMAND\n", "\n")
+
+    def print_help(self, file=None):
+        _print_help(self.format_help(), sys.stdout if file is None else file)
+
+
+def _print_help(text: str, stream) -> None:
+    if style.enabled(stream):
+        text = style.paint(text, banner=text == _ROOT_HELP)
+    print(text, end="", file=stream)
+
+
+def _tidy_help(parser: argparse.ArgumentParser) -> None:
+    """Give every command a description and the same plain headings."""
+    parser.color = False  # Python 3.14 colors argparse output itself; style.py does that here.
+    parser._positionals.title, parser._optionals.title = "Arguments", "Options"
+    for action in parser._actions:
+        if not isinstance(action, argparse._SubParsersAction):
+            continue
+        action.metavar = "COMMAND"
+        parser._positionals.title = "Commands"
+        summaries = {choice.dest: choice.help for choice in action._choices_actions}
+        for name, child in action.choices.items():
+            if not child.description and (summary := summaries.get(name)):
+                child.description = summary[0].upper() + summary[1:] + "."
+            _tidy_help(child)
 
 
 _EXAMPLES = {
@@ -146,12 +181,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("settings", nargs="*", metavar="SETTING",
                    help="any order: on, off, 40, +10, a color, warm, neutral, or cool")
     power = p.add_mutually_exclusive_group()
-    power.add_argument("--on", dest="on", action="store_true", default=None)
-    power.add_argument("--off", dest="off", action="store_true")
-    p.add_argument("--brightness")
+    power.add_argument("--on", dest="on", action="store_true", default=None, help="turn the light on")
+    power.add_argument("--off", dest="off", action="store_true", help="turn the light off")
+    p.add_argument("--brightness", metavar="LEVEL", help="0 to 100")
     group = p.add_mutually_exclusive_group()
-    group.add_argument("--color")
-    group.add_argument("--white")
+    group.add_argument("--color", help="name, #RRGGBB, or R,G,B")
+    group.add_argument("--white", metavar="TONE", help="0 (warmest) to 100 (coolest)")
     p.add_argument("--shortcut", action="store_true", help=argparse.SUPPRESS)
     _add_output_options(p)
     p = sub.add_parser("fade", description=_EXAMPLES["fade"], formatter_class=argparse.RawDescriptionHelpFormatter, help="fade to a brightness over time")
@@ -213,6 +248,7 @@ def build_parser() -> argparse.ArgumentParser:
     auth_sub = authentication.add_subparsers(dest="auth_command", required=True, parser_class=CLIArgumentParser)
     for name, help_text in (("login", "sign in and import paired bulb records"), ("status", "show safe authentication capability status"), ("import-legacy", "import saved credentials from the previous app"), ("forget", "remove the selected device's saved key")):
         _add_output_options(auth_sub.add_parser(name, help=help_text))
+    _tidy_help(parser)
     return parser
 
 
@@ -350,6 +386,24 @@ def _setting_command(words: list[str], options: list[str]) -> list[str]:
     return ["set", "--shortcut", *options, *words]
 
 
+def _colors_help() -> str:
+    names = [name for name in NAMED_COLORS if name not in controls.WHITE_TONES]
+    whites = ["warm", "neutral", "cool"]
+    rows = lambda items: "\n".join("".join(f"   {name:<13}" for name in items[i:i + 4]).rstrip() for i in range(0, len(items), 4))
+    return f"""Colors
+{rows(names)}
+
+Whites
+{rows(whites)}
+
+Use them
+  cync coral               just the color
+  cync 40 lavender         with a brightness, in either order
+  cync teal 60 5s          fade to 60% teal over 5 seconds
+  cync '#33AAFF'           any hex color; keep the quotes
+"""
+
+
 def _help_text(topic: str | list[str] | None = None) -> str:
     """Return the root help, or the help for one named command."""
     parser = build_parser()
@@ -358,8 +412,7 @@ def _help_text(topic: str | list[str] | None = None) -> str:
     # An alias such as "lights" points at a real command; describe that one.
     topics = [topic] if isinstance(topic, str) else list(topic)
     if topics[0] == "colors":
-        names = ", ".join([*(name for name in NAMED_COLORS if name not in controls.WHITE_TONES), "warm", "neutral", "cool"])
-        return f"Colors: {names}\nOr any hex color, such as cync '#33AAFF'. Add a brightness in either order: cync 40 red\n"
+        return _colors_help()
     if topics[0] not in _COMMANDS and controls.is_setting(topics[0]):
         topics = ["set"]
     path = _ALIASES.get(topics[0], [topics[0]]) + topics[1:]
@@ -852,7 +905,7 @@ def _human_state(result: dict[str, Any]) -> str:
 def _print_human(result: dict[str, Any]) -> None:
     command = result.get("command", "")
     if command == "help":
-        print(result.get("help", ""), end="")
+        _print_help(result.get("help", ""), sys.stdout)
         return
     if result.get("accepted"):
         print("Fade started. Use `cync fade status` to check or `cync fade cancel` to stop.")

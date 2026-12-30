@@ -24,6 +24,8 @@ Read [README.md](README.md), [the command reference](docs/commands.md), and
 
 - Keep everyday commands short; advanced options belong in command help/docs.
   Preserve explicit commands, aliases, and the schema-version-1 JSON envelope.
+- Write help as plain text. `style.py` colors it only for a terminal and must never
+  change its wording or layout, so pipes and `--json` stay plain.
 - Brightness zero means off. Color shortcuts power on first; explicit color and
   white-level operations preserve power. Power-on must precede brightness writes
   because the bulb can restore its old brightness when turned on.

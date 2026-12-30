@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import os
 import sys
 import tempfile
@@ -275,6 +276,35 @@ class CLITests(unittest.TestCase):
                 self.assertIn("cync 40 red", cli._help_text(topic))
         self.assertIn("lavender", cli._help_text("colors"))
         self.assertEqual(cli._normalize_help(["40", "red", "help"]), ["help", "set"])
+
+    def test_help_color_never_changes_the_text(self):
+        parser = cli.build_parser()
+        topics = [None, *parser._subparsers._group_actions[0].choices, "scene save", "fade status", "auth login"]
+        for topic in topics:
+            with self.subTest(topic=topic):
+                plain = cli._help_text(topic.split() if topic else None)
+                self.assertNotIn("\033", plain)
+                self.assertLessEqual(max(map(len, plain.splitlines())), 100)
+                self.assertEqual(re.sub(r"\033\[[0-9;]*m", "", cli.style.paint(plain)), plain)
+        self.assertIn("██", cli.style.paint(cli._help_text("colors")))
+        self.assertLessEqual(max(map(len, cli._ROOT_HELP.splitlines())), 80)
+
+    def test_help_is_colored_only_on_a_terminal_that_wants_it(self):
+        class Terminal(StringIO):
+            def isatty(self):
+                return True
+        for argv in (["--help"], ["help"], ["help", "colors"], ["fade", "--help"]):
+            for stream, env, colored in ((Terminal(), {"TERM": "xterm-256color"}, True),
+                                         (Terminal(), {"TERM": "xterm", "NO_COLOR": "1"}, False),
+                                         (Terminal(), {"TERM": "dumb"}, False),
+                                         (StringIO(), {"TERM": "xterm-256color"}, False)):
+                with self.subTest(argv=argv, env=env, colored=colored), patch.dict(cli.style.os.environ, env, clear=True), \
+                        patch.object(cli.outbox, "take_failure", return_value=None), redirect_stdout(stream):
+                    try:
+                        cli.main(argv)
+                    except SystemExit as done:
+                        self.assertEqual(done.code, 0)
+                    self.assertEqual("\033[" in stream.getvalue(), colored)
 
     def test_stop_and_version(self):
         self.assertEqual(cli._normalize_shortcuts(["stop"]), ["fade", "cancel"])

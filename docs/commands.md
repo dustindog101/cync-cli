@@ -4,6 +4,8 @@
 `cync fade --help` explains a command. Help also accepts nested paths, such as
 `cync scene save help` or `cync help scene save`. Alias help follows the underlying action:
 `cync help save` describes `scene save`, including its required name.
+`cync help colors` shows every color name with a swatch. Help is colored only in a
+terminal; pipes, `--json`, `NO_COLOR=1`, and `TERM=dumb` get plain text.
 
 ## Light selection and output
 
